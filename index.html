@@ -182,10 +182,10 @@ select { cursor: pointer; text-align: left; }
     <img id="user-avatar" style="width:24px;height:24px;border-radius:50%" src="" alt="">
     <span id="user-name" style="color:#C8A96E;font-weight:700"></span>
     <span style="color:#555">|</span>
-    <span style="color:#888">Imóvel:</span>
+    <span style="color:#888">Projecto:</span>
     <select id="imovel-selector" onchange="carregarImovel(this.value)"
-      style="background:#1A1A1A;color:#C8A96E;border:1px solid #C8A96E40;border-radius:4px;padding:3px 8px;font-size:11px;font-family:Arial;outline:none;cursor:pointer">
-      <option value="">-- Seleccionar imóvel --</option>
+      style="background:#1A1A1A;color:#C8A96E;border:1px solid #C8A96E40;border-radius:4px;padding:3px 8px;font-size:11px;font-family:Arial;outline:none;cursor:pointer;max-width:250px">
+      <option value="">-- Seleccionar projecto --</option>
     </select>
     <button onclick="novoImovel()" style="background:#C8A96E;color:#1A1A1A;border:none;border-radius:4px;padding:4px 10px;font-size:10px;font-weight:700;cursor:pointer">+ NOVO</button>
     <button onclick="guardarImovel()" id="btn-guardar" style="background:#1B5E20;color:#fff;border:none;border-radius:4px;padding:4px 10px;font-size:10px;font-weight:700;cursor:pointer;display:none">💾 GUARDAR</button>
@@ -1809,24 +1809,52 @@ function driveUpload(metadata, content, fileId) {
   }).then(function(res){ return res.json(); });
 }
 
-function obterOuCriarPasta() {
+// Encontrar pasta "Departamento Comercial" no Drive
+function encontrarPastaDeptComercial() {
   return driveAPI('GET', 'files', null, {
-    q: "name='" + FOLDER_NAME + "' and mimeType='application/vnd.google-apps.folder' and trashed=false",
+    q: "name='Departamento Comercial' and mimeType='application/vnd.google-apps.folder' and trashed=false",
     fields: 'files(id,name)',
   }).then(function(result) {
     if (result.files && result.files.length > 0) return result.files[0].id;
+    // Se não existir, criar
     return driveAPI('POST', 'files', {
-      name: FOLDER_NAME,
+      name: 'Departamento Comercial',
       mimeType: 'application/vnd.google-apps.folder',
     }).then(function(folder){ return folder.id; });
   });
 }
 
+// Encontrar ou criar subpasta do projecto dentro de Departamento Comercial
+function encontrarOuCriarPastaProjeto(nome) {
+  var deptId = window._driveDeptId;
+  return driveAPI('GET', 'files', null, {
+    q: "name='" + nome.replace(/'/g, "\\'") + "' and mimeType='application/vnd.google-apps.folder' and '" + deptId + "' in parents and trashed=false",
+    fields: 'files(id,name)',
+  }).then(function(result) {
+    if (result.files && result.files.length > 0) return result.files[0].id;
+    return driveAPI('POST', 'files', {
+      name: nome,
+      mimeType: 'application/vnd.google-apps.folder',
+      parents: [deptId],
+    }).then(function(folder){ return folder.id; });
+  });
+}
+
+// Encontrar calculadora.json dentro de uma pasta de projecto
+function encontrarJsonNaPasta(pastaId) {
+  return driveAPI('GET', 'files', null, {
+    q: "name='calculadora.json' and '" + pastaId + "' in parents and trashed=false",
+    fields: 'files(id,name,modifiedTime)',
+  }).then(function(result) {
+    return (result.files && result.files.length > 0) ? result.files[0] : null;
+  });
+}
+
 function inicializarDrive() {
   setSaveStatus('A ligar ao Google Drive...');
-  obterOuCriarPasta().then(function(folderId) {
-    window._driveFolderId = folderId;
-    return listarImoveis(folderId);
+  encontrarPastaDeptComercial().then(function(deptId) {
+    window._driveDeptId = deptId;
+    return listarProjetos(deptId);
   }).then(function() {
     setSaveStatus('✓ Ligado ao Google Drive');
   }).catch(function(e) {
@@ -1835,20 +1863,24 @@ function inicializarDrive() {
   });
 }
 
-function listarImoveis(folderId) {
+// Listar subpastas de Departamento Comercial como projectos
+function listarProjetos(deptId) {
   return driveAPI('GET', 'files', null, {
-    q: "'" + folderId + "' in parents and mimeType='application/json' and trashed=false",
+    q: "'" + deptId + "' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false",
     fields: 'files(id,name,modifiedTime)',
-    orderBy: 'modifiedTime desc',
+    orderBy: 'name',
+    pageSize: 100,
   }).then(function(result) {
     var selector = document.getElementById('imovel-selector');
-    selector.innerHTML = '<option value="">-- Seleccionar imóvel --</option>';
+    selector.innerHTML = '<option value="">-- Seleccionar projecto --</option>';
+    window._projetosPastas = {};
     if (result.files) {
-      result.files.forEach(function(file) {
+      result.files.forEach(function(folder) {
         var opt = document.createElement('option');
-        opt.value = file.id;
-        opt.textContent = file.name.replace('.json', '');
+        opt.value = folder.id;
+        opt.textContent = folder.name;
         selector.appendChild(opt);
+        window._projetosPastas[folder.id] = folder.name;
       });
     }
   });
@@ -1857,36 +1889,50 @@ function listarImoveis(folderId) {
 // ── CRUD IMÓVEIS ─────────────────────────────────────────────────────────────
 
 function novoImovel() {
-  var nome = prompt('Nome do imóvel (ex: Rua do Clube 15, Coimbra):');
+  var nome = prompt('Nome do projecto (ex: Prédio Rua do Clube):\n\nSe já existir uma pasta com este nome no Departamento Comercial, os dados serão guardados lá dentro.');
   if (!nome || !nome.trim()) return;
-  if (!accessToken || !window._driveFolderId) {
+  if (!accessToken || !window._driveDeptId) {
     alert('Por favor faça login com o Google primeiro.');
     return;
   }
   currentImovelNome = nome.trim();
   currentImovelId = null;
+  window._currentPastaId = null;
   limparCamposDrive();
   calc();
   guardarImovel().then(function(){
-    setSaveStatus('✓ Novo imóvel criado: ' + currentImovelNome);
+    setSaveStatus('✓ Novo projecto criado: ' + currentImovelNome);
   });
 }
 
-function carregarImovel(fileId) {
-  if (!fileId || !accessToken) return;
+function carregarImovel(pastaId) {
+  if (!pastaId || !accessToken) return;
   setSaveStatus('A carregar...');
-  fetch('https://www.googleapis.com/drive/v3/files/' + fileId + '?alt=media', {
-    headers: { 'Authorization': 'Bearer ' + accessToken }
-  }).then(function(res){ return res.json(); })
-  .then(function(dados) {
-    currentImovelId = fileId;
-    currentImovelNome = (dados.meta && dados.meta.nome) ? dados.meta.nome : 'Imóvel';
-    preencherCamposDrive(dados);
-    calc();
-    calcComp();
-    document.getElementById('btn-guardar').style.display = '';
-    var modDate = dados.meta && dados.meta.modificado ? new Date(dados.meta.modificado).toLocaleString('pt-PT') : '';
-    setSaveStatus('✓ Carregado: ' + currentImovelNome + (modDate ? ' (' + modDate + ')' : ''));
+  currentImovelNome = window._projetosPastas[pastaId] || 'Projecto';
+  window._currentPastaId = pastaId;
+
+  encontrarJsonNaPasta(pastaId).then(function(file) {
+    if (!file) {
+      // Pasta existe mas sem calculadora.json — limpar campos
+      currentImovelId = null;
+      limparCamposDrive();
+      calc();
+      document.getElementById('btn-guardar').style.display = '';
+      setSaveStatus('✓ Projecto: ' + currentImovelNome + ' (sem dados guardados — preencha e guarde)');
+      return;
+    }
+    currentImovelId = file.id;
+    return fetch('https://www.googleapis.com/drive/v3/files/' + file.id + '?alt=media', {
+      headers: { 'Authorization': 'Bearer ' + accessToken }
+    }).then(function(res){ return res.json(); })
+    .then(function(dados) {
+      preencherCamposDrive(dados);
+      calc();
+      calcComp();
+      document.getElementById('btn-guardar').style.display = '';
+      var modDate = dados.meta && dados.meta.modificado ? new Date(dados.meta.modificado).toLocaleString('pt-PT') : '';
+      setSaveStatus('✓ Carregado: ' + currentImovelNome + (modDate ? ' (' + modDate + ')' : ''));
+    });
   }).catch(function(e) {
     setSaveStatus('⚠ Erro ao carregar: ' + e.message);
     console.error(e);
@@ -1894,29 +1940,41 @@ function carregarImovel(fileId) {
 }
 
 function guardarImovel() {
-  if (!accessToken || !window._driveFolderId) {
+  if (!accessToken || !window._driveDeptId) {
     alert('Por favor faça login com o Google primeiro.');
     return Promise.resolve();
   }
   if (!currentImovelNome) {
-    var nome = prompt('Nome do imóvel:');
+    var nome = prompt('Nome do projecto:');
     if (!nome) return Promise.resolve();
     currentImovelNome = nome.trim();
   }
   setSaveStatus('A guardar...');
   var dados = recolherDadosDrive();
-  var nomeFile = currentImovelNome.replace(/[^a-zA-Z0-9À-ÿ\s\-_]/g, '') + '.json';
-  var metadata = currentImovelId
-    ? { name: nomeFile }
-    : { name: nomeFile, parents: [window._driveFolderId] };
 
-  return driveUpload(metadata, dados, currentImovelId).then(function(result) {
+  // Encontrar ou criar pasta do projecto, depois guardar calculadora.json lá dentro
+  var promise;
+  if (window._currentPastaId) {
+    promise = Promise.resolve(window._currentPastaId);
+  } else {
+    promise = encontrarOuCriarPastaProjeto(currentImovelNome);
+  }
+
+  return promise.then(function(pastaId) {
+    window._currentPastaId = pastaId;
+    var metadata = currentImovelId
+      ? { name: 'calculadora.json' }
+      : { name: 'calculadora.json', parents: [pastaId] };
+    return driveUpload(metadata, dados, currentImovelId);
+  }).then(function(result) {
     currentImovelId = result.id;
-    return listarImoveis(window._driveFolderId);
+    return listarProjetos(window._driveDeptId);
   }).then(function() {
-    document.getElementById('imovel-selector').value = currentImovelId;
+    if (window._currentPastaId) {
+      document.getElementById('imovel-selector').value = window._currentPastaId;
+    }
     document.getElementById('btn-guardar').style.display = '';
-    setSaveStatus('✓ Guardado às ' + new Date().toLocaleTimeString('pt-PT'));
+    setSaveStatus('✓ Guardado em "Dept. Comercial/' + currentImovelNome + '" às ' + new Date().toLocaleTimeString('pt-PT'));
   }).catch(function(e) {
     setSaveStatus('⚠ Erro ao guardar: ' + e.message);
     console.error(e);
